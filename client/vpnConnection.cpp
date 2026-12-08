@@ -507,9 +507,11 @@ void VpnConnection::appendSplitTunnelingConfig()
             appsJsonArray.append(app.appPath.isEmpty() ? app.packageName : app.appPath);
         }
 
+#ifndef Q_OS_ANDROID
         if (appsJsonArray.isEmpty()) {
             appsRouteMode = amnezia::AppsRouteMode::VpnAllApps;
         }
+#endif
     }
 
     m_vpnConfiguration.insert(configKey::appSplitTunnelType, appsRouteMode);

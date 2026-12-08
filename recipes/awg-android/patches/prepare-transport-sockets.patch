@@ -1,0 +1,248 @@
+--- a/tunnel/tools/libwg-go/api-android.go
++++ b/tunnel/tools/libwg-go/api-android.go
+@@ -8,10 +8,12 @@
+ // #cgo LDFLAGS: -llog
+ // #include <android/log.h>
+ // #include <stdlib.h>
++// extern int awgPrepareSocket(int fd);
+ // extern int awgUidFilterAllow(const char *network, const char *src_ip, int src_port, const char *dst_ip, int dst_port);
+ import "C"
+ 
+ import (
++	"errors"
+ 	"fmt"
+ 	"math"
+ 	"net"
+@@ -91,11 +93,17 @@
+ 	}
+ 
+ 	logger.Verbosef("Attaching to interface %v", name)
+-	device := device.NewDevice(tun, conn.NewStdNetBind(), logger)
++	bind := conn.NewStdNetBindWithSocketControl(func(fd uintptr) error {
++		if C.awgPrepareSocket(C.int(fd)) == 0 {
++			return errors.New("transport socket preparation failed")
++		}
++		return nil
++	})
++	device := device.NewDevice(tun, bind, logger)
+ 
+ 	err = device.IpcSet(settings)
+ 	if err != nil {
+-		unix.Close(int(tunFd))
++		device.Close()
+ 		logger.Errorf("IpcSet: %v", err)
+ 		return -1
+ 	}
+@@ -127,10 +135,13 @@
+ 	err = device.Up()
+ 	if err != nil {
+ 		logger.Errorf("Unable to bring up device: %v", err)
+-		uapiFile.Close()
++		if uapi != nil {
++			uapi.Close()
++		}
+ 		device.Close()
+ 		return -1
+ 	}
++	device.InitiateHandshakes()
+ 	logger.Verbosef("Device started")
+ 
+ 	var i int32
+@@ -141,7 +152,9 @@
+ 	}
+ 	if i == math.MaxInt32 {
+ 		logger.Errorf("Unable to find empty handle")
+-		uapiFile.Close()
++		if uapi != nil {
++			uapi.Close()
++		}
+ 		device.Close()
+ 		return -1
+ 	}
+--- a/tunnel/tools/libwg-go/jni.c
++++ b/tunnel/tools/libwg-go/jni.c
+@@ -42,16 +42,16 @@
+ 	pthread_key_create(&uid_filter_thread_key, uid_filter_detach_thread);
+ }
+ 
+-static JNIEnv *uid_filter_env(void)
++static JNIEnv *callback_env(JavaVM *vm)
+ {
+ 	JNIEnv *env;
+ 
+-	if ((*uid_filter_vm)->GetEnv(uid_filter_vm, (void **)&env, JNI_VERSION_1_6) == JNI_OK)
++	if ((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) == JNI_OK)
+ 		return env;
+-	if ((*uid_filter_vm)->AttachCurrentThreadAsDaemon(uid_filter_vm, &env, NULL) != JNI_OK)
++	if ((*vm)->AttachCurrentThreadAsDaemon(vm, &env, NULL) != JNI_OK)
+ 		return NULL;
+ 	pthread_once(&uid_filter_thread_key_once, uid_filter_create_thread_key);
+-	pthread_setspecific(uid_filter_thread_key, uid_filter_vm);
++	pthread_setspecific(uid_filter_thread_key, vm);
+ 	return env;
+ }
+ 
+@@ -68,7 +68,7 @@
+ 		pthread_mutex_unlock(&uid_filter_lock);
+ 		return 0;
+ 	}
+-	env = uid_filter_env();
++	env = callback_env(uid_filter_vm);
+ 	/* The thread never returns to Java, so local references must be freed here. */
+ 	if (!env || (*env)->PushLocalFrame(env, 4) != JNI_OK) {
+ 		if (env)
+@@ -134,6 +134,80 @@
+ 		(*env)->DeleteGlobalRef(env, old_obj);
+ 	if (filter)
+ 		awgSetUidFilter(1);
++	return 0;
++}
++
++static pthread_mutex_t socket_preparer_lock = PTHREAD_MUTEX_INITIALIZER;
++static JavaVM *socket_preparer_vm;
++static jobject socket_preparer_obj;
++static jmethodID socket_preparer_method;
++
++int awgPrepareSocket(int fd)
++{
++	JNIEnv *env;
++	jobject obj;
++	jmethodID method;
++	jboolean prepared = JNI_FALSE;
++
++	pthread_mutex_lock(&socket_preparer_lock);
++	if (!socket_preparer_obj) {
++		pthread_mutex_unlock(&socket_preparer_lock);
++		return 0;
++	}
++	env = callback_env(socket_preparer_vm);
++	if (!env || (*env)->PushLocalFrame(env, 1) != JNI_OK) {
++		if (env)
++			(*env)->ExceptionClear(env);
++		pthread_mutex_unlock(&socket_preparer_lock);
++		return 0;
++	}
++	obj = (*env)->NewLocalRef(env, socket_preparer_obj);
++	method = socket_preparer_method;
++	pthread_mutex_unlock(&socket_preparer_lock);
++
++	if (obj)
++		prepared = (*env)->CallBooleanMethod(env, obj, method, (jint)fd);
++	if ((*env)->ExceptionCheck(env)) {
++		(*env)->ExceptionClear(env);
++		prepared = JNI_FALSE;
++	}
++	(*env)->PopLocalFrame(env, NULL);
++	return prepared == JNI_TRUE;
++}
++
++JNIEXPORT jint JNICALL Java_org_amnezia_awg_GoBackend_awgSetSocketPreparer(JNIEnv *env, jclass c, jobject preparer)
++{
++	JavaVM *vm = NULL;
++	jobject obj = NULL, old_obj;
++	jmethodID method = NULL;
++	jclass preparer_class;
++
++	if (preparer) {
++		if ((*env)->GetJavaVM(env, &vm) != JNI_OK)
++			return -1;
++		preparer_class = (*env)->GetObjectClass(env, preparer);
++		if (!preparer_class)
++			return -1;
++		method = (*env)->GetMethodID(env, preparer_class, "prepare", "(I)Z");
++		(*env)->DeleteLocalRef(env, preparer_class);
++		if (!method) {
++			(*env)->ExceptionClear(env);
++			return -1;
++		}
++		obj = (*env)->NewGlobalRef(env, preparer);
++		if (!obj)
++			return -1;
++	}
++
++	pthread_mutex_lock(&socket_preparer_lock);
++	old_obj = socket_preparer_obj;
++	socket_preparer_obj = obj;
++	socket_preparer_method = method;
++	if (vm)
++		socket_preparer_vm = vm;
++	pthread_mutex_unlock(&socket_preparer_lock);
++	if (old_obj)
++		(*env)->DeleteGlobalRef(env, old_obj);
+ 	return 0;
+ }
+ 
+--- a/tunnel/tools/libwg-go/amneziawg-go/conn/bind_std.go
++++ b/tunnel/tools/libwg-go/amneziawg-go/conn/bind_std.go
+@@ -30,6 +30,7 @@
+ // methods for sending and receiving multiple datagrams per-syscall. See the
+ // proposal in https://github.com/golang/go/issues/45886#issuecomment-1218301564.
+ type StdNetBind struct {
++	socketControl func(uintptr) error
+ 	mu            sync.Mutex // protects all fields except as specified
+ 	ipv4          *net.UDPConn
+ 	ipv6          *net.UDPConn
+@@ -119,8 +120,28 @@
+ 	return e.AddrPort.String()
+ }
+ 
+-func listenNet(network string, port int) (*net.UDPConn, int, error) {
+-	conn, err := listenConfig().ListenPacket(context.Background(), network, ":"+strconv.Itoa(port))
++func NewStdNetBindWithSocketControl(control func(uintptr) error) Bind {
++	bind := NewStdNetBind().(*StdNetBind)
++	bind.socketControl = control
++	return bind
++}
++
++func listenNet(network string, port int, control func(uintptr) error) (*net.UDPConn, int, error) {
++	config := listenConfig()
++	if control != nil {
++		platformControl := config.Control
++		config.Control = func(network, address string, raw syscall.RawConn) error {
++			if err := platformControl(network, address, raw); err != nil {
++				return err
++			}
++			var controlErr error
++			if err := raw.Control(func(fd uintptr) { controlErr = control(fd) }); err != nil {
++				return err
++			}
++			return controlErr
++		}
++	}
++	conn, err := config.ListenPacket(context.Background(), network, ":"+strconv.Itoa(port))
+ 	if err != nil {
+ 		return nil, 0, err
+ 	}
+@@ -156,13 +177,13 @@
+ 	var v4pc *ipv4.PacketConn
+ 	var v6pc *ipv6.PacketConn
+ 
+-	v4conn, port, err = listenNet("udp4", port)
++	v4conn, port, err = listenNet("udp4", port, s.socketControl)
+ 	if err != nil && !errors.Is(err, syscall.EAFNOSUPPORT) {
+ 		return nil, 0, err
+ 	}
+ 
+ 	// Listen on the same port as we're using for ipv4.
+-	v6conn, port, err = listenNet("udp6", port)
++	v6conn, port, err = listenNet("udp6", port, s.socketControl)
+ 	if uport == 0 && errors.Is(err, syscall.EADDRINUSE) && tries < 100 {
+ 		v4conn.Close()
+ 		tries++
+--- a/tunnel/tools/libwg-go/amneziawg-go/device/device.go
++++ b/tunnel/tools/libwg-go/amneziawg-go/device/device.go
+@@ -586,6 +586,14 @@
+ 	return nil
+ }
+ 
++func (device *Device) InitiateHandshakes() {
++	device.peers.RLock()
++	defer device.peers.RUnlock()
++	for _, peer := range device.peers.keyMap {
++		peer.SendHandshakeInitiation(false)
++	}
++}
++
+ func (device *Device) BindClose() error {
+ 	device.net.Lock()
+ 	err := closeBindLocked(device)

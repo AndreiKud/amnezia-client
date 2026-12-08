@@ -18,6 +18,7 @@ import android.os.Message
 import android.os.Messenger
 import android.os.PowerManager
 import android.os.Process
+import android.os.SystemClock
 import androidx.annotation.MainThread
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -26,6 +27,7 @@ import java.net.UnknownHostException
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.LazyThreadSafetyMode.NONE
 import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -40,6 +42,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.amnezia.vpn.protocol.BadConfigException
 import org.amnezia.vpn.protocol.ProtocolState.CONNECTED
 import org.amnezia.vpn.protocol.ProtocolState.CONNECTING
@@ -50,6 +53,7 @@ import org.amnezia.vpn.protocol.ProtocolState.UNKNOWN
 import org.amnezia.vpn.protocol.VpnException
 import org.amnezia.vpn.protocol.VpnStartException
 import org.amnezia.vpn.protocol.putStatus
+import org.amnezia.vpn.protocol.wireguard.Wireguard
 import org.amnezia.vpn.util.LoadLibraryException
 import org.amnezia.vpn.util.Log
 import org.amnezia.vpn.util.Prefs
@@ -76,6 +80,12 @@ private const val PREFS_SERVER_INDEX = "LAST_SERVER_INDEX"
 private const val TRAFFIC_STATS_UPDATE_TIMEOUT = 1000L
 private const val DISCONNECT_TIMEOUT = 5000L
 private const val STOP_SERVICE_TIMEOUT = 5000L
+private const val WAKE_RECONNECT_MIN_SCREEN_OFF_TIME = 60_000L
+private const val WAKE_RECONNECT_DELAY = 1000L
+private const val NETWORK_READY_TIMEOUT = 15_000L
+private const val RECONNECT_HANDSHAKE_TIMEOUT = 15_000L
+private const val RECONNECT_RETRY_DELAY = 2_000L
+private const val RECONNECT_MAX_ATTEMPTS = 3
 
 @SuppressLint("Registered")
 open class AmneziaVpnService : VpnService() {
@@ -100,6 +110,8 @@ open class AmneziaVpnService : VpnService() {
     private var connectionJob: Job? = null
     private var disconnectionJob: Job? = null
     private var trafficStatsUpdateJob: Job? = null
+    private var wakeReconnectJob: Job? = null
+    private var screenOffTime: Long? = null
     // private var statisticsSendingJob: Job? = null
     private lateinit var networkState: NetworkState
     private lateinit var trafficStats: TrafficStats
@@ -330,16 +342,43 @@ open class AmneziaVpnService : VpnService() {
     }
 
     private fun registerScreenStateBroadcastReceivers() {
-        if (serviceNotification.isNotificationEnabled()) {
-            Log.d(TAG, "Register screen state broadcast receivers")
-            screenOnReceiver = registerBroadcastReceiver(Intent.ACTION_SCREEN_ON) {
-                if (isConnected && serviceNotification.isNotificationEnabled()) startTrafficStatsUpdateJob()
-            }
-
-            screenOffReceiver = registerBroadcastReceiver(Intent.ACTION_SCREEN_OFF) {
-                stopTrafficStatsUpdateJob()
-            }
+        if (screenOnReceiver != null) return
+        Log.d(TAG, "Register screen state broadcast receivers")
+        screenOnReceiver = registerBroadcastReceiver(Intent.ACTION_SCREEN_ON) {
+            reconnectAfterWake()
+            if (isConnected && serviceNotification.isNotificationEnabled()) startTrafficStatsUpdateJob()
         }
+
+        screenOffReceiver = registerBroadcastReceiver(Intent.ACTION_SCREEN_OFF) {
+            if (screenOffTime == null && isConnected && vpnProto == VpnProto.AWG) {
+                screenOffTime = SystemClock.elapsedRealtime()
+            }
+            stopTrafficStatsUpdateJob()
+        }
+    }
+
+    @MainThread
+    private fun reconnectAfterWake() {
+        val screenOffAt = screenOffTime ?: return
+        screenOffTime = null
+        if (!isConnected || vpnProto != VpnProto.AWG ||
+            SystemClock.elapsedRealtime() - screenOffAt < WAKE_RECONNECT_MIN_SCREEN_OFF_TIME
+        ) return
+
+        cancelWakeReconnect()
+        wakeReconnectJob = mainScope.launch {
+            delay(WAKE_RECONNECT_DELAY)
+            networkState.awaitAvailableNetwork()
+            wakeReconnectJob = null
+            Log.d(TAG, "Reconnect AWG after wake")
+            reconnect()
+        }
+    }
+
+    @MainThread
+    private fun cancelWakeReconnect() {
+        wakeReconnectJob?.cancel()
+        wakeReconnectJob = null
     }
 
     private fun unregisterScreenStateBroadcastReceivers() {
@@ -386,6 +425,8 @@ open class AmneziaVpnService : VpnService() {
                     }
 
                     DISCONNECTED -> {
+                        cancelWakeReconnect()
+                        screenOffTime = null
                         networkState.unbindNetworkListener()
                         stopTrafficStatsUpdateJob()
                         // stopSendingStatistics()
@@ -403,7 +444,11 @@ open class AmneziaVpnService : VpnService() {
                         // stopSendingStatistics()
                     }
 
-                    CONNECTING, UNKNOWN -> {}
+                    CONNECTING -> {
+                        if (vpnProto?.protocol is Wireguard) networkState.bindNetworkListener()
+                    }
+
+                    UNKNOWN -> {}
                 }
             }
         }
@@ -432,14 +477,12 @@ open class AmneziaVpnService : VpnService() {
 
     @MainThread
     private fun enableNotification() {
-        registerScreenStateBroadcastReceivers()
         serviceNotification.updateNotification(serverName, vpnProto?.label, protocolState.value)
         launchTrafficStatsUpdate()
     }
 
     @MainThread
     private fun disableNotification() {
-        unregisterScreenStateBroadcastReceivers()
         stopTrafficStatsUpdateJob()
     }
 
@@ -492,6 +535,10 @@ open class AmneziaVpnService : VpnService() {
 
     @MainThread
     private fun connectToVpn(vpnConfig: String) {
+        if (protocolState.value == RECONNECTING) {
+            if (connectionJob?.isActive != true) reconnect()
+            return
+        }
         if (isConnected || protocolState.value == CONNECTING) return
 
         Log.d(TAG, "Start VPN connection")
@@ -512,6 +559,7 @@ open class AmneziaVpnService : VpnService() {
             return
         }
 
+        val protocol = vpnProto!!.protocol
         protocolState.value = CONNECTING
 
         if (!checkPermission()) {
@@ -523,15 +571,20 @@ open class AmneziaVpnService : VpnService() {
             disconnectionJob?.join()
             disconnectionJob = null
 
-            vpnProto?.protocol?.let { protocol ->
-                protocol.initialize(applicationContext, protocolState, ::onError)
-                protocol.startVpn(config, Builder(), ::protect)
+            protocol.initialize(applicationContext, protocolState, ::onError)
+            if (protocol is Wireguard) {
+                protocol.underlyingNetwork = withTimeoutOrNull(NETWORK_READY_TIMEOUT) {
+                    networkState.awaitAvailableNetwork()
+                } ?: throw VpnStartException("No validated underlying network available")
             }
+            protocol.startVpn(config, Builder(), ::protect)
         }
     }
 
     @MainThread
     private fun disconnect() {
+        cancelWakeReconnect()
+        screenOffTime = null
         if (isUnknown || isDisconnected || protocolState.value == DISCONNECTING) return
 
         Log.d(TAG, "Stop VPN connection")
@@ -558,14 +611,55 @@ open class AmneziaVpnService : VpnService() {
 
     @MainThread
     private fun reconnect() {
-        if (!isConnected) return
+        val protocol = vpnProto?.protocol ?: return
+        if (!isConnected && !(protocol is Wireguard && protocolState.value == RECONNECTING)) return
+        if (protocol is Wireguard && protocolState.value == RECONNECTING &&
+            connectionJob?.isActive == true &&
+            protocol.underlyingNetwork == networkState.currentAvailableNetwork
+        ) return
 
+        cancelWakeReconnect()
         Log.d(TAG, "Reconnect VPN")
 
         protocolState.value = RECONNECTING
 
+        val previousJob = connectionJob
+        previousJob?.cancel()
         connectionJob = connectionScope.launch {
-            vpnProto?.protocol?.reconnectVpn(Builder(), ::protect)
+            previousJob?.join()
+            if (protocol is Wireguard) {
+                recoverWireguard(protocol)
+            } else {
+                protocol.reconnectVpn(Builder(), ::protect)
+            }
+        }
+    }
+
+    private suspend fun recoverWireguard(protocol: Wireguard) {
+        repeat(RECONNECT_MAX_ATTEMPTS) { attempt ->
+            Log.i(TAG, "AWG recovery attempt ${attempt + 1}/$RECONNECT_MAX_ATTEMPTS")
+            val network = withTimeoutOrNull(NETWORK_READY_TIMEOUT) {
+                networkState.awaitAvailableNetwork()
+            }
+            if (network != null) {
+                try {
+                    protocol.underlyingNetwork = network
+                    protocol.reconnectVpn(Builder(), ::protect)
+                    val connected = withTimeoutOrNull(RECONNECT_HANDSHAKE_TIMEOUT) {
+                        protocolState.first { it == CONNECTED }
+                    }
+                    if (connected != null) return
+                    Log.w(TAG, "No handshake after AWG recovery attempt ${attempt + 1}")
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "AWG recovery attempt failed: ${e.javaClass.simpleName}")
+                }
+            }
+            if (attempt + 1 < RECONNECT_MAX_ATTEMPTS) delay(RECONNECT_RETRY_DELAY)
+        }
+        if (protocolState.value == RECONNECTING) {
+            onError("AWG connection could not be restored after $RECONNECT_MAX_ATTEMPTS attempts. Reconnect manually.")
         }
     }
 

@@ -6,6 +6,7 @@ import android.net.ConnectivityManager.NetworkCallback
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET
+import android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN
 import android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED
 import android.net.NetworkRequest
 import android.os.Build
@@ -13,6 +14,9 @@ import android.os.Handler
 import androidx.core.content.getSystemService
 import kotlin.LazyThreadSafetyMode.NONE
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.filterNotNull
 import org.amnezia.vpn.util.Log
 
 private const val TAG = "NetworkState"
@@ -23,7 +27,12 @@ class NetworkState(
 ) {
     private var currentNetwork: Network? = null
     private var validated: Boolean = false
+    private var blocked: Boolean? = null
+    private val availableNetwork = MutableStateFlow<Network?>(null)
     private var isListenerBound = false
+
+    val currentAvailableNetwork: Network?
+        get() = availableNetwork.value
 
     private val handler: Handler by lazy(NONE) {
         Handler(context.mainLooper)
@@ -36,6 +45,7 @@ class NetworkState(
     private val networkRequest: NetworkRequest by lazy(NONE) {
         NetworkRequest.Builder()
             .addCapability(NET_CAPABILITY_INTERNET)
+            .addCapability(NET_CAPABILITY_NOT_VPN)
             .build()
     }
 
@@ -51,30 +61,40 @@ class NetworkState(
             }
 
             private fun checkNetworkState(network: Network, networkCapabilities: NetworkCapabilities) {
-                if (currentNetwork == null) {
-                    currentNetwork = network
-                    validated = networkCapabilities.hasCapability(NET_CAPABILITY_VALIDATED)
-                } else {
-                    if (currentNetwork != network) {
-                        currentNetwork = network
-                        validated = false
-                    }
-                    if (!validated) {
-                        validated = networkCapabilities.hasCapability(NET_CAPABILITY_VALIDATED)
-                        if (validated) onNetworkChange()
-                    }
+                val previousNetwork = currentNetwork
+                val wasAvailable = availableNetwork.value != null
+                if (currentNetwork != network) {
+                    blocked = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) false else null
+                }
+                currentNetwork = network
+                validated = networkCapabilities.hasCapability(NET_CAPABILITY_VALIDATED)
+                availableNetwork.value = network.takeIf { validated && blocked == false }
+                if (previousNetwork != null && availableNetwork.value != null &&
+                    (previousNetwork != network || !wasAvailable)
+                ) {
+                    onNetworkChange()
                 }
             }
 
             override fun onBlockedStatusChanged(network: Network, blocked: Boolean) {
                 Log.v(TAG, "onBlockedStatusChanged: $network, $blocked")
+                if (currentNetwork != network) return
+                val wasAvailable = availableNetwork.value != null
+                this@NetworkState.blocked = blocked
+                availableNetwork.value = network.takeIf { validated && !blocked }
+                if (!wasAvailable && availableNetwork.value != null) onNetworkChange()
             }
 
             override fun onLost(network: Network) {
                 Log.v(TAG, "onLost: $network")
+                if (currentNetwork != network) return
+                validated = false
+                availableNetwork.value = null
             }
         }
     }
+
+    suspend fun awaitAvailableNetwork(): Network = availableNetwork.filterNotNull().first()
 
     suspend fun bindNetworkListener() {
         if (isListenerBound) return
@@ -113,5 +133,7 @@ class NetworkState(
         isListenerBound = false
         currentNetwork = null
         validated = false
+        blocked = null
+        availableNetwork.value = null
     }
 }

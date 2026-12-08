@@ -1,6 +1,6 @@
 from conan import ConanFile
 from conan.tools.cmake import cmake_layout, CMake, CMakeToolchain
-from conan.tools.files import copy, replace_in_file
+from conan.tools.files import copy, get, patch, replace_in_file, save
 from conan.tools.env import VirtualBuildEnv, Environment
 from conan.errors import ConanInvalidConfiguration
 from conan.tools.scm import Git
@@ -13,6 +13,7 @@ class AwgAndroid(ConanFile):
     name = "awg-android"
     version = "3.1.20260814"
     settings = "os", "arch", "build_type", "compiler"
+    exports = "patches/*"
 
     def configure(self):
         self.settings.rm_safe("compiler.libcxx")
@@ -40,6 +41,13 @@ class AwgAndroid(ConanFile):
             target=".",
             args=["--recurse-submodules", "--branch", f"v{self.version}"]
         )
+        get(self,
+            url="https://codeload.github.com/amnezia-tun0-fix/amneziawg-go/tar.gz/4215308dc74ce7c934187e74aef3d8263d7e8f76",
+            filename="amneziawg-go-strict.tar.gz",
+            sha256="661341c7898005e94acfa78401925744320962c346e0d06ea3e830c543b2bc6b",
+            destination=os.path.join(self.source_folder, "tunnel", "tools", "libwg-go", "amneziawg-go"),
+            strip_root=True,
+        )
 
     def generate(self):
         VirtualBuildEnv(self).generate()
@@ -52,6 +60,41 @@ class AwgAndroid(ConanFile):
         tc.generate()
 
     def _patch_sources(self):
+        libwg_go = os.path.join(self.source_folder, "tunnel", "tools", "libwg-go")
+        patch(self,
+            base_path=self.source_folder,
+            patch_file=os.path.join(self.recipe_folder, "patches", "strict-split-jni.patch"),
+        )
+        patch(self,
+            base_path=os.path.join(libwg_go, "amneziawg-go"),
+            patch_file=os.path.join(self.recipe_folder, "patches", "strict-split-followups.patch"),
+        )
+        patch(self,
+            base_path=self.source_folder,
+            patch_file=os.path.join(self.recipe_folder, "patches", "prepare-transport-sockets.patch"),
+        )
+        save(self, os.path.join(libwg_go, "go.mod"),
+            "\nreplace github.com/amnezia-vpn/amneziawg-go/v3 => ./amneziawg-go\n",
+            append=True,
+        )
+        replace_in_file(self,
+            os.path.join(self.source_folder, "tunnel", "tools", "libwg-go", "Makefile"),
+            "GO_VERSION := 1.24.2",
+            "export GOTOOLCHAIN := local\n\nGO_VERSION := 1.25.14",
+        )
+        for old_hash, new_hash in (
+            ("238d9c065d09ff6af229d2e3b8b5e85e688318d69f4006fb85a96e41c216ea83",
+             "b09087a67d5792a8b0fcbf74212d62560c94ac8a8fd750ff920d8cb5f1e20118"),
+            ("b70f8b3c5b4ccb0ad4ffa5ee91cd38075df20fdbd953a1daedd47f50fbcff47a",
+             "5b26c0b6f308240fca2614fb02f622cfcc8c0cc3b69c78bba4845489a4590259"),
+            ("68097bd680839cbc9d464a0edce4f7c333975e27a90246890e9f1078c7e702ad",
+             "a21ae5633a269bcd7e90cf767e48225633795e99d831742cbf3397064fee7712"),
+        ):
+            replace_in_file(self,
+                os.path.join(self.source_folder, "tunnel", "tools", "libwg-go", "Makefile"),
+                old_hash,
+                new_hash,
+            )
         if platform.system() == 'Darwin':
             replace_in_file(self,
                 os.path.join(self.source_folder, "tunnel", "tools", "libwg-go", "Makefile"),

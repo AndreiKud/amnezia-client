@@ -1,16 +1,21 @@
 package org.amnezia.vpn.protocol.wireguard
 
+import android.net.Network
 import android.net.VpnService.Builder
+import android.os.ParcelFileDescriptor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.isActive
 import org.amnezia.awg.GoBackend
 import org.amnezia.vpn.protocol.Protocol
 import org.amnezia.vpn.protocol.ProtocolState.CONNECTED
+import org.amnezia.vpn.protocol.ProtocolState.CONNECTING
 import org.amnezia.vpn.protocol.ProtocolState.DISCONNECTED
+import org.amnezia.vpn.protocol.ProtocolState.RECONNECTING
 import org.amnezia.vpn.protocol.Statistics
 import org.amnezia.vpn.protocol.VpnException
 import org.amnezia.vpn.protocol.VpnStartException
@@ -29,10 +34,14 @@ open class Wireguard : Protocol() {
 
     private var tunnelHandle: Int = -1
     private var config: WireguardConfig? = null // save config for reconnect
+    private var appSplitTunnelType: Int = 0
+    @Volatile var underlyingNetwork: Network? = null
+    private var vpnInterface: ParcelFileDescriptor? = null
     protected open val ifName: String = "amn0"
     private lateinit var scope: CoroutineScope
     private var statusJob: Job? = null
 
+    @get:Synchronized
     override val statistics: Statistics
         get() {
             if (tunnelHandle == -1) return Statistics.EMPTY_STATISTICS
@@ -62,7 +71,13 @@ open class Wireguard : Protocol() {
 
     override suspend fun startVpn(config: JSONObject, vpnBuilder: Builder, protect: (Int) -> Boolean) {
         val wireguardConfig = parseConfig(config)
-        start(wireguardConfig, vpnBuilder, protect)
+        appSplitTunnelType = config.optInt("appSplitTunnelType")
+        try {
+            start(wireguardConfig, vpnBuilder, protect)
+        } catch (e: Exception) {
+            stopVpn()
+            throw e
+        }
         this.config = wireguardConfig
     }
 
@@ -154,6 +169,7 @@ open class Wireguard : Protocol() {
             ?.let { setDisableCookies(it) }
     }
 
+    @Synchronized
     private fun start(
         config: WireguardConfig,
         vpnBuilder: Builder,
@@ -165,28 +181,53 @@ open class Wireguard : Protocol() {
             return
         }
 
+        val uidFilter = StrictSplitTunnelGuard.create(context, appSplitTunnelType, config)
+        val network = underlyingNetwork ?: throw VpnStartException("No underlying network available")
+        val settings = config.toWgUserspaceString()
         buildVpnInterface(config, vpnBuilder)
+        vpnBuilder.setUnderlyingNetworks(arrayOf(network))
 
-        vpnBuilder.establish().use { tunFd ->
-            if (stopExistingVpn && tunnelHandle != -1) {
-                turnOffVpn()
+        val interfaceFd = vpnBuilder.establish()
+            ?: throw VpnStartException("Create VPN interface: permission not granted or revoked")
+        turnOffVpn()
+        if (stopExistingVpn) state.compareAndSet(CONNECTED, RECONNECTING)
+        vpnInterface?.close()
+        // Keep the interface routed through VPN if a recovery attempt cannot start the backend.
+        vpnInterface = interfaceFd
+
+        val socketPreparer = GoBackend.SocketPreparer { fd ->
+            try {
+                if (!protect(fd)) {
+                    false
+                } else {
+                    ParcelFileDescriptor.fromFd(fd).use {
+                        network.bindSocket(it.fileDescriptor)
+                    }
+                    true
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Transport socket preparation failed: ${e.javaClass.simpleName}")
+                false
             }
-            if (tunFd == null) {
-                throw VpnStartException("Create VPN interface: permission not granted or revoked")
-            }
+        }
+
+        try {
             Log.i(TAG, "awg-go backend ${GoBackend.awgVersion()}")
-            tunnelHandle = GoBackend.awgTurnOn(ifName, tunFd.detachFd(), config.toWgUserspaceString())
-        }
-
-        if (tunnelHandle < 0) {
-            tunnelHandle = -1
-            throw VpnStartException("Wireguard tunnel creation error")
-        }
-
-        if (!protect(GoBackend.awgGetSocketV4(tunnelHandle)) || !protect(GoBackend.awgGetSocketV6(tunnelHandle))) {
-            GoBackend.awgTurnOff(tunnelHandle)
-            tunnelHandle = -1
-            throw VpnStartException("Protect VPN interface: permission not granted or revoked")
+            if (GoBackend.awgSetSocketPreparer(socketPreparer) != 0) {
+                throw VpnStartException("Could not register transport socket preparer")
+            }
+            if (GoBackend.awgSetUidFilter(uidFilter) != 0) {
+                throw VpnStartException("Could not register app split tunneling filter")
+            }
+            ParcelFileDescriptor.dup(interfaceFd.fileDescriptor).use { tunFd ->
+                tunnelHandle = GoBackend.awgTurnOn(ifName, tunFd.detachFd(), settings)
+            }
+            if (tunnelHandle < 0) {
+                throw VpnStartException("Wireguard tunnel creation error")
+            }
+        } catch (e: Exception) {
+            turnOffVpn()
+            throw e
         }
         launchStatusJob()
     }
@@ -194,17 +235,19 @@ open class Wireguard : Protocol() {
     private fun launchStatusJob() {
         Log.d(TAG, "Launch status job")
         statusJob = scope.launch {
-            while (true) {
-                val lastHandshake = getLastHandshake()
-                Log.v(TAG, "lastHandshake=$lastHandshake")
-                if (lastHandshake == 0L) {
-                    delay(1000)
-                    continue
+            while (isActive) {
+                synchronized(this@Wireguard) {
+                    if (!isActive) return@launch
+                    val lastHandshake = getLastHandshake()
+                    if (lastHandshake > 0L) {
+                        if (!state.compareAndSet(CONNECTING, CONNECTED)) {
+                            state.compareAndSet(RECONNECTING, CONNECTED)
+                        }
+                        statusJob = null
+                        return@launch
+                    }
                 }
-                if (lastHandshake == -2L || lastHandshake > 0L) state.value = CONNECTED
-                else if (lastHandshake == -1L) state.value = DISCONNECTED
-                statusJob = null
-                break
+                delay(1000)
             }
         }
     }
@@ -232,15 +275,17 @@ open class Wireguard : Protocol() {
         statusJob = null
         val handleToClose = tunnelHandle
         tunnelHandle = -1
-        GoBackend.awgTurnOff(handleToClose)
+        if (handleToClose >= 0) GoBackend.awgTurnOff(handleToClose)
+        GoBackend.awgSetUidFilter(null)
+        GoBackend.awgSetSocketPreparer(null)
     }
 
+    @Synchronized
     override fun stopVpn() {
-        if (tunnelHandle == -1) {
-            Log.w(TAG, "Tunnel already down")
-            return
-        }
         turnOffVpn()
+        vpnInterface?.close()
+        vpnInterface = null
+        underlyingNetwork = null
         state.value = DISCONNECTED
     }
 
